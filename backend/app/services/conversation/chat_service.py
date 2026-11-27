@@ -27,10 +27,44 @@ from .step_manager import ScenarioState
 
 log = logging.getLogger(__name__)
 FALLBACK_REPLIES = ["I did that. What next?", "I can't manage this step", "Something has changed"]
+# minimum hospital tier per emergency: 1 = primary, 2 = secondary (default), 3 = tertiary
+TIER_NEED = {"cardiac_arrest_adult": 3, "cardiac_arrest_child_infant": 3, "heart_attack": 3, "stroke": 3, "road_not_breathing_car": 3, "road_not_breathing_bike": 3,
+             "bleeding_severe": 3, "electric_shock": 3, "drowning": 3, "head_injury": 3, "chest_abdomen_injury": 3, "amputation": 3, "burns": 3,
+             "minor_wound": 1, "nosebleed": 1, "fever": 1, "panic_attack": 1, "fainting": 1, "insect_sting": 1, "fracture_sprain": 1,
+             "fall_or_machinery_trauma": 1, "infection_red_flags": 1, "high_blood_sugar": 1, "animal_bite": 1}
+
+
+def _tier_rank(h: dict) -> int:
+    t = str(h.get("tier", "")).lower()
+    return 3 if "tert" in t else 1 if "prim" in t else 2
+
 INTRO_URGENT = "Call 108 now (or ask someone to). I'll guide you step by step while help is on the way."
 ARRIVED_RE = re.compile(r"\b(help|ambulance|paramedics?|medics?)\s+(has\s+|have\s+|just\s+)?(arrived|reached|is here|are here)\b", re.I)
 NEG_RE = re.compile(r"\b(didn'?t work|did not work|not working|doesn'?t work|isn'?t working|no change|not helping|nothing happened|getting worse|still\s+\w+)\b", re.I)
 
+def _club_steps(steps: list[dict], max_chars: int = 200, max_group: int = 3) -> list[dict]:
+    """Merge neighbouring steps into one card so the user sees fewer, fuller steps."""
+    out, group = [], []
+
+    def flush():
+        if not group:
+            return
+        card = dict(group[0])
+        card["text"] = " ".join(s["text"].strip() for s in group)
+        if group[-1].get("not_worked"):
+            card["not_worked"] = group[-1]["not_worked"]
+        out.append(card)
+
+    for s in steps:
+        size = sum(len(g["text"]) for g in group) + len(s["text"])
+        if group and (len(group) >= max_group or size > max_chars):
+            flush()
+            group.clear()
+        group.append(s)
+    flush()
+    for i, s in enumerate(out):
+        s["index"], s["total"] = i, len(out)
+    return out
 
 @dataclass
 class ChatRequest:
@@ -104,19 +138,21 @@ class ChatService:
         return "\n".join(lines)
 
     def _hospital_prompt(self, state: ScenarioState, req: ChatRequest) -> dict:
-        """Popup data: call 108 or navigate straight to the best hospital tier for this emergency."""
+        """Popup data: the nearest hospital whose tier is enough for this emergency."""
         lat, lon = req.lat or state.lat, req.lon or state.lon
         hosp = None
         if lat is not None and lon is not None:
             try:
-                res = self.hospitals.nearby(lat, lon, state.condition, limit=1)["results"]
-                hosp = res[0] if res else None
+                res = self.hospitals.nearby(lat, lon, None, limit=40)["results"]
+                need = TIER_NEED.get(state.condition, 2)
+                ok = [h for h in res if _tier_rank(h) >= need] or res
+                hosp = min(ok, key=lambda h: h["distance_km"]) if ok else None
             except Exception:
                 hosp = None
         url = hosp["directions_url"] + "&travelmode=driving" if hosp else "https://www.google.com/maps/search/?api=1&query=nearest+hospital"
         return {"type": "hospital_prompt", "text": "Before we start, you first need to contact the hospital.", "maps_url": url, "condition": state.condition,
                 "hospital": {"name": hosp["name"], "distance_km": hosp["distance_km"], "tier": hosp["tier"]} if hosp else None}
-
+    
     def _start(self, user_id, session, state: ScenarioState, condition: str, location: str | None, role: str, for_self: bool,
                age_band: str | None, protocol: str, intro: str | None, urgent: bool, req: ChatRequest) -> list[dict]:
         cond_id = adjust_condition(condition, protocol)
@@ -132,7 +168,7 @@ class ChatService:
         state.status, state.condition, state.location = "active", cond_id, loc
         state.role, state.for_self, state.age_band, state.protocol = role, for_self, age_band, protocol
         state.incident_id, state.index = incident["id"], 0
-        state.steps = [s.to_dict() for s in steps]
+        state.steps = _club_steps([s.to_dict() for s in steps])
         state.lat, state.lon = req.lat, req.lon
         self._event(user_id, state, "scenario_started", {"title": cond.title, "text": cond.title})
         self._event(user_id, state, "step_shown", {"step_id": steps[0].id, "step_text": steps[0].text})
@@ -200,20 +236,15 @@ class ChatService:
     def _handle_video(self, user_id, session, state, req, role, video, text, age_band, protocol, for_self, history) -> list[dict]:
         frames = video_frames.extract_frames(video[0])
         if not frames:
-            return [{"type": "text", "text": "I could not read that video. Please send a short MP4 clip, or describe what is happening."}]
-        desc = video_frames.describe(self.llm, frames, text)
-        head = [{"type": "text", "text": f"From the video: {desc}"}] if desc else []
-        combined = f"{text} {desc}".strip()
-        if state.incident_id:  # one emergency per chat: the video is new information about it
-            if desc:
-                self._event(user_id, state, "note", {"text": f"Video shows: {desc}"})
-            return head + self._answer_question(user_id, combined or "What should I do now?", state, history)
-        route = scenario_router.rule_based_match(combined, self.store)
-        if route.kind == "emergency":
-            return head + self._start(user_id, session, state, route.condition, route.location, role, for_self, age_band, protocol, None,
-                                      emergency_triage.is_urgent(combined), req)
-        return head + [{"type": "text", "text": "Tell me what happened and who is hurt, so I can guide you."}]
-
+            return [{"type": "text", "text": "I could not read that video. Please send a short MP4 clip."}]
+        if state.incident_id:  # one emergency per chat: carry on with the current step
+            return [self._step_msg(state)] if state.active else [{"type": "text", "text": "Noted. Tell me what you need next."}]
+        options = "\n".join(f"{c.id}: {c.title}" for c in self.store.conditions.values())
+        out = video_frames.classify(self.llm, frames, text, options)
+        cond = out.get("condition")
+        if cond in self.store.conditions:
+            return self._start(user_id, session, state, cond, out.get("location"), role, for_self, age_band, protocol, None, True, req)
+        return [{"type": "text", "text": "I could not see an emergency in that video. Tell me what happened and who is hurt."}]
     # ------------------------------------------------------------------ actions
     def _next(self, user_id, state: ScenarioState) -> list[dict]:
         if not state.active:

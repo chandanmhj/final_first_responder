@@ -4,7 +4,7 @@ import io
 from ..rag.generation import GroqClient
 
 PROMPT = ("These {n} frames come from one short video, in time order. Describe in two or three short sentences what is happening and what "
-          "first-aid problem it shows (for example: person collapsed and not moving, deep bleeding cut, choking, burn, snake bite). "
+          "first-aid problem it , explain whateverr is happening in the video (for example: person collapsed and not moving, deep bleeding cut, choking, burn, snake bite). "
           "Mention hazards such as traffic, fire or water. Do not diagnose. The person says: \"{text}\". "
           "Return JSON: {{\"description\": \"...\"}}")
 
@@ -49,3 +49,17 @@ def describe(llm: GroqClient, frames: list[bytes], text: str) -> str:
         return str(out.get("description", ""))[:400]
     except Exception:
         return ""
+
+CLASSIFY = ("These frames come from one short video of a possible medical emergency. Pick the single best matching emergency from this list (id: title):\n{opts}\n"
+            "Return JSON {{\"condition\": \"<id from the list, or null if no emergency is visible>\", \"location\": \"<home, public_place, workplace, road_accident_scene, water_body, outdoors, or null>\"}}. "
+            "The person says: \"{text}\".")
+
+
+def classify(llm: GroqClient, frames: list[bytes], text: str, options: str) -> dict:
+    """Ask the vision model which emergency the video shows. Empty dict if it cannot."""
+    if not llm.ready or not frames:
+        return {}
+    try:
+        return llm.vision_json_multi([(f, "image/jpeg") for f in frames], CLASSIFY.format(opts=options, text=text or ""), max_tokens=120)
+    except Exception:
+        return {}

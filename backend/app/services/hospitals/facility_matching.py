@@ -6,11 +6,12 @@ def _req(requirements: dict, condition: str | None) -> dict:
     return {**default, **(requirements.get("conditions", {}).get(condition or "", {}))}
 
 
-def rank(candidates: list[tuple[dict, float]], requirements: dict, condition: str | None) -> list[dict]:
+def rank(candidates: list[tuple[dict, float]], requirements: dict, condition: str | None,
+         min_results: int = 3) -> list[dict]:
     """Return hospital dicts (with distance and reasons) sorted best first.
 
     candidates: list of (hospital, distance_km). Hospitals below the minimum emergency status are dropped; if that leaves
-    nothing, the minimum is relaxed one level so the user still gets an answer.
+    fewer than min_results, hospitals one status level lower are added after the strict matches.
     """
     rank_of = requirements.get("status_rank") or {"confirmed": 3, "probable": 2, "specialty_only": 1, "unlikely": 0}
     req = _req(requirements, condition)
@@ -38,12 +39,15 @@ def rank(candidates: list[tuple[dict, float]], requirements: dict, condition: st
                 reasons.append("emergency care listed")
             elif h["emergency_status"] == "probable":
                 reasons.append("emergency care likely (not confirmed)")
+            else:
+                reasons.append("emergency care not confirmed, call first")
             if matched:
                 reasons.append("capability: " + ", ".join(matched) + ("" if h.get("verified") else " (inferred from name)"))
             out.append({**h, "distance_km": round(d, 1), "score": round(score, 2), "reasons": reasons})
         return sorted(out, key=lambda x: -x["score"])
 
     res = build(need)
-    if not res and need > 0:
-        res = build(need - 1)
+    if len(res) < min_results and need > 0:
+        seen = {(h["name"], h["lat"], h["lon"]) for h in res}
+        res += [h for h in build(need - 1) if (h["name"], h["lat"], h["lon"]) not in seen]
     return res
